@@ -334,6 +334,7 @@ const DEF_LOC=[
 // ── STATE ────────────────────────────────────────────────────────────────────
 let msToken=null,msUser=null,msMembers=[],msPlanId=null,msBuckets={};
 let spItemId=null,syncTimer=null,lastHash='';
+let _dirty=false; // blocks sync overwrite during active edits
 let activeSection='headlines',activeSCTab=0,modalCtx=null;
 // Timer state
 let timerStart=null,timerElapsed=0,timerRunning=false,timerInterval=null;
@@ -703,6 +704,8 @@ async function loadSP(force=false){
     }
     const data=await res.json();
     const items=data.value||[];
+    // Block overwrite if user has unsaved edits in progress
+    if(_dirty&&!force){console.log('Sync skipped — edits in progress');return false;}
     // Find our shared state item by title
     const item=items.find(x=>x.fields?.Title===SP_TITLE)||items[0];
     if(item){
@@ -1203,7 +1206,7 @@ function renderAgendaSidebar(){
   }).join("");
 }
 function agendaGoTo(i){
-  flushRockFields();saveLocal();if(msToken)pushSP().catch(function(e){console.warn(e);});
+  flushRockFields();saveLocal();_dirty=false;if(msToken)pushSP().then(function(){lastHash=JSON.stringify(D);}).catch(function(e){console.warn(e);});
   activeAgendaItem=i;
   const map={0:"headlines",1:"scorecard",2:"rocks",3:"todos",4:"ids",5:"conclude"};
   const target=map[i];
@@ -1390,9 +1393,18 @@ function updRF(i,f,v){
   var r=getRocks();
   if(!r[i])return;
   r[i][f]=v;
+  _dirty=true;
   saveLocal();
   clearTimeout(window._rpt);
-  window._rpt=setTimeout(function(){if(msToken)pushSP().catch(function(e){console.warn(e);});},800);
+  window._rpt=setTimeout(function(){
+    if(msToken){
+      pushSP().then(function(){
+        _dirty=false;
+        lastHash=JSON.stringify(D);
+        console.log('Rock saved to SharePoint');
+      }).catch(function(e){console.warn('rock push failed:',e);});
+    }
+  },800);
 }
 function updRS(i,v){var r=getRocks();if(!r[i])return;r[i].status=v;save();render();}
 function flushRockFields(){
@@ -1407,9 +1419,24 @@ function flushRockFields(){
   }
 }
 function saveAllRocks(){
-  flushRockFields();save();
-  var el=document.getElementById('rss');
-  if(el){el.textContent='Saved ✅';setTimeout(function(){if(el)el.textContent='';},2000);}
+  flushRockFields();
+  saveLocal();
+  if(msToken){
+    pushSP().then(function(){
+      _dirty=false;
+      lastHash=JSON.stringify(D);
+      var el=document.getElementById('rss');
+      if(el){el.textContent='Saved ✅';setTimeout(function(){if(el)el.textContent='';},2000);}
+    }).catch(function(e){
+      console.warn('saveAllRocks push failed:',e);
+      var el=document.getElementById('rss');
+      if(el){el.textContent='Save failed ❌';setTimeout(function(){if(el)el.textContent='';},3000);}
+    });
+  } else {
+    saveLocal();
+    var el=document.getElementById('rss');
+    if(el){el.textContent='Saved locally ✅';setTimeout(function(){if(el)el.textContent='';},2000);}
+  }
 }
 function saveRockField(i,f,v){var r=getRocks();if(r[i])r[i][f]=v;}
 function forcePush(){if(msToken){lastHash='';pushSP().catch(e=>console.warn('forcePush error:',e));}}
@@ -1903,6 +1930,14 @@ applySettings();
 migrateLegacyData();
 fixWeeks();
 render();
+// Global dirty tracking — blocks sync overwrite while user is typing anywhere
+document.addEventListener('input',function(e){
+  if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'){
+    _dirty=true;
+    clearTimeout(window._dirtyTimer);
+    window._dirtyTimer=setTimeout(function(){_dirty=false;},3000);
+  }
+});
 // Handle auth redirect token in URL hash
 const _hash=location.hash;
 if(_hash&&_hash.includes('access_token')){
