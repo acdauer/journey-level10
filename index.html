@@ -572,6 +572,13 @@ function migrateLegacyData(){
     D.meetingDurations={};
     console.log('Migrated legacy meetingDurations to admin meeting');
   }
+  // Remove Devan from all meeting headline lists
+  Object.keys(D.meetings||{}).forEach(function(mt){
+    var m=D.meetings[mt];
+    if(m&&m.headlines){
+      m.headlines=m.headlines.filter(function(h){return h.person!=='Devan';});
+    }
+  });
 }
 
 function getRocks(){
