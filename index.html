@@ -275,8 +275,8 @@ const FIXED_PLAN_ID='h8KG0NpqNkGvaiP7Y0_NMWUAD6t1';
 const MEETING_TYPES={
   admin:{
     label:'Admin Sync',
-    members:['Andy','Pete','Devan','Najla'],
-    emails:['andy@journeyautorepair.com','pete@journeyautorepair.com','devan@journeyautorepair.com','najla@journeyautorepair.com'],
+    members:['Andy','Pete','Najla'],
+    emails:['andy@journeyautorepair.com','pete@journeyautorepair.com','najla@journeyautorepair.com'],
     scTabs:['Corporate Goals','Individual'],
     scKeys:['corporate','individual']
   },
@@ -316,7 +316,7 @@ const DEF_AGENDA=[
   {label:'Conclude & rate the meeting',minutes:5}
 ];
 const DEF_CORP=[
-  {id:1,metric:'Architect Meetings',owner:'Devan',goal:'4',freq:'Weekly',values:{}},
+  {id:1,metric:'Architect Meetings',owner:'Pete',goal:'4',freq:'Weekly',values:{}},
   {id:2,metric:'Credit Card Receipts Audit',owner:'Najla',goal:'4',freq:'Weekly',values:{}},
   {id:3,metric:'Sweep US Bank Funds',owner:'Najla',goal:'1',freq:'Weekly',values:{}},
   {id:4,metric:'RO Audits',owner:'Andy',goal:'4',freq:'Weekly',values:{}},
@@ -397,8 +397,7 @@ function defData(){return{
       headlines:[
         {id:1,person:'Andy',text:'',weekData:{}},
         {id:2,person:'Pete',text:'',weekData:{}},
-        {id:3,person:'Devan',text:'',weekData:{}},
-        {id:4,person:'Najla',text:'',weekData:{}}
+        {id:3,person:'Najla',text:'',weekData:{}}
       ],
       todos:[],ids:[],
       weekRatings:{},meetingDurations:{},agDone:{}
@@ -430,7 +429,8 @@ function defData(){return{
       weekRatings:{},meetingDurations:{},agDone:{}
     }
   },
-  ratings:{},weekRatings:{},meetingDurations:{} // legacy
+  ratings:{},weekRatings:{},meetingDurations:{}, // legacy
+  sharedTimer:{running:false,startedAt:null,elapsed:0,meetingType:null,week:null}
 };}
 function loadLocal(){
   try{
@@ -659,6 +659,8 @@ async function onSignedIn(){
     startSync();
     setAbar('conn');
     render();
+    // Sync timer if meeting already running
+    checkTimerSync();
   }catch(e){
     console.warn('signin error:',e);
     setAbar('err','Connection failed — check app permissions in Azure');
@@ -759,14 +761,62 @@ async function pushSP(){
     }
   }catch(e){console.warn('pushSP error:',e);}
 }
+function syncTimerFromShared(){
+  const st=D.sharedTimer;
+  if(!st||!st.running)return;
+  // Only sync if same meeting type and week and we didn't start it
+  if(st.meetingType!==activeMeetingType||st.week!==curWeek())return;
+  if(timerRunning)return; // we're already running
+  // Start our local timer synced to the shared start time
+  timerElapsed=st.elapsed||0;
+  timerStart=st.startedAt;
+  timerRunning=true;
+  clearInterval(timerInterval);
+  timerInterval=setInterval(updateTimerDisplay,1000);
+  const btn=document.getElementById('timer-btn');
+  if(btn){
+    btn.innerHTML='<i class="ti ti-player-stop"></i> Stop';
+    btn.style.borderColor='var(--re)';
+    btn.style.color='var(--re)';
+  }
+  console.log('Timer synced from shared state');
+}
+
+function checkTimerSync(){
+  const st=D.sharedTimer;
+  if(!st)return;
+  if(st.running&&!timerRunning&&st.meetingType===activeMeetingType&&st.week===curWeek()){
+    syncTimerFromShared();
+  } else if(!st.running&&timerRunning&&st.meetingType===activeMeetingType){
+    // Timer was stopped remotely
+    timerRunning=false;
+    clearInterval(timerInterval);
+    timerElapsed=st.elapsed||0;
+    timerStart=null;
+    updateTimerDisplay();
+    const btn=document.getElementById('timer-btn');
+    if(btn){
+      btn.innerHTML='<i class="ti ti-player-play"></i> Start';
+      btn.style.borderColor='var(--gr)';
+      btn.style.color='var(--gr)';
+    }
+  }
+}
+
 function startSync(){
   if(syncTimer)clearInterval(syncTimer);
   syncTimer=setInterval(async()=>{
     if(msToken){
       const updated=await loadSP();
-      if(updated)render();
+      if(updated){
+        checkTimerSync();
+        render();
+      } else {
+        // Still check timer even if data didn't change
+        checkTimerSync();
+      }
     }
-  },15000);
+  },5000);
 }
 
 // ── MEMBERS ───────────────────────────────────────────────────────────────────
@@ -852,6 +902,8 @@ function toggleTimer(){
     const md=mData();
     if(!md.meetingDurations)md.meetingDurations={};
     md.meetingDurations[curWeek()]=timerElapsed;
+    // Clear shared timer so others see it stopped
+    D.sharedTimer={running:false,startedAt:null,elapsed:timerElapsed,meetingType:activeMeetingType,week:curWeek()};
     save();
     // Make sure we're viewing current week after stopping
     D.wkIdx=D.weeks.length-1;
@@ -865,6 +917,10 @@ function toggleTimer(){
     // Start
     timerRunning=true;
     timerStart=Date.now();
+    // Write shared timer state so everyone sees it
+    D.sharedTimer={running:true,startedAt:timerStart,elapsed:timerElapsed,meetingType:activeMeetingType,week:curWeek()};
+    saveLocal();
+    if(msToken)pushSP().catch(e=>console.warn(e));
     const btn=document.getElementById('timer-btn');
     if(btn){btn.innerHTML='<i class="ti ti-player-stop"></i> Stop';btn.style.borderColor='var(--re)';btn.style.color='var(--re)';}
     timerInterval=setInterval(updateTimerDisplay,1000);
@@ -1930,6 +1986,8 @@ applySettings();
 migrateLegacyData();
 fixWeeks();
 render();
+// Sync timer if meeting already running when page loads
+if(D.sharedTimer&&D.sharedTimer.running)syncTimerFromShared();
 // Global dirty tracking — blocks sync overwrite while user is typing anywhere
 document.addEventListener('input',function(e){
   if(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA'){
