@@ -232,6 +232,10 @@ select:focus{outline:none;border-color:var(--o)}
         <div class="srow"><label>Sub-tab 4</label><input id="ss3"/></div>
       </div>
       <div class="ssec"><div class="ssectitle">Agenda items</div><div id="sagenda"></div></div>
+      <div class="ssec"><div class="ssectitle">Teams channel posts</div>
+        <div style="font-size:11px;color:var(--t2);margin-bottom:6px">New To-Dos and Rocks post a message to the channel chosen for each meeting.</div>
+        <div id="steams"></div>
+      </div>
     </div>
     <div class="sfoot">
       <button class="ssave" onclick="saveSettings()">Save settings</button>
@@ -260,7 +264,7 @@ select:focus{outline:none;border-color:var(--o)}
 // ── CONFIG ───────────────────────────────────────────────────────────────────
 const CLIENT_ID='2e3191bd-33d5-4a17-bed6-120fe0476f6d';
 const TENANT_ID='51d52d84-027d-48f3-8d09-628380cb4704';
-const SCOPES='Tasks.ReadWrite Group.Read.All Group.ReadWrite.All User.Read User.ReadBasic.All Sites.ReadWrite.All Mail.Send';
+const SCOPES='Tasks.ReadWrite Group.Read.All Group.ReadWrite.All User.Read User.ReadBasic.All Sites.ReadWrite.All Mail.Send Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Send';
 const REDIRECT_URI=location.href.split('?')[0].split('#')[0];
 const AUTH_URL=`https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/authorize`;
 const SP_HOST='journeyautorepair.sharepoint.com';
@@ -860,24 +864,122 @@ async function ensureBucket(name){
   if(!msPlanId)return null;
   try{const b=await gPost('planner/buckets',{name,planId:msPlanId,orderHint:' !'});msBuckets[name]=b.id;return b.id;}catch(e){return null;}
 }
-async function createPlannerTask(todo){
-  if(!msToken)return;
-  if(!msPlanId){await loadPlans();if(!msPlanId)return;}
+function plannerAssignee(owner){
+  const ol=(owner||'').toLowerCase().trim();
+  if(!ol||ol==='—')return null;
+  return msMembers.find(m=>m.displayName===owner||(m.mail&&m.mail.split('@')[0].toLowerCase()===ol)||m.displayName?.toLowerCase()===ol||m.displayName?.toLowerCase().startsWith(ol))||null;
+}
+function plannerDue(txt){
+  if(!txt||txt==='—')return null;
   try{
-    const bid=await ensureBucket('This Week');
-    const ol=todo.owner.toLowerCase();
-    const assignee=msMembers.find(m=>m.displayName===todo.owner||(m.mail&&m.mail.split('@')[0]===todo.owner)||m.displayName?.toLowerCase()===ol||m.displayName?.toLowerCase().startsWith(ol));
-    const assignments={};
-    if(assignee)assignments[assignee.id]={'@odata.type':'#microsoft.graph.plannerAssignment',orderHint:' !'};
-    let due=null;try{const d=new Date(todo.due+', '+new Date().getFullYear());if(!isNaN(d.getTime()))due=d.toISOString();}catch(e){}
-    const task=await gPost('planner/tasks',{planId:msPlanId,bucketId:bid||undefined,title:todo.task,assignments,dueDateTime:due});
+    const t=String(txt).replace(/^Wk\s+/i,'');
+    const d=/\d{4}/.test(t)?new Date(t):new Date(t+', '+new Date().getFullYear());
+    if(!isNaN(d.getTime())){d.setHours(12,0,0,0);return d.toISOString();}
+  }catch(e){}
+  return null;
+}
+async function newPlannerTask(title,owner,due,bucketName,notes){
+  if(!msToken)return null;
+  if(!msPlanId){await loadPlans();if(!msPlanId)return null;}
+  const bid=await ensureBucket(bucketName);
+  const assignee=plannerAssignee(owner);
+  const assignments={};
+  if(assignee)assignments[assignee.id]={'@odata.type':'#microsoft.graph.plannerAssignment',orderHint:' !'};
+  const task=await gPost('planner/tasks',{planId:msPlanId,bucketId:bid||undefined,title,assignments,dueDateTime:plannerDue(due)});
+  if(notes&&notes.trim()){
+    try{const det=await gGet(`planner/tasks/${task.id}/details`);await gPatch(`planner/tasks/${task.id}/details`,{description:notes},det['@odata.etag']);}catch(e){}
+  }
+  return task;
+}
+async function createPlannerTask(todo){
+  try{
+    const task=await newPlannerTask(todo.task,todo.owner,todo.due,'This Week',todo.notes);
+    if(!task)return;
     todo.plannerId=task.id;todo.plannerSynced=true;save();render();
     console.log('Planner task created:',todo.task);
   }catch(e){console.warn('createPlannerTask:',e);}
 }
+async function createRockPlannerTask(rock){
+  try{
+    const label=(MEETING_TYPES[activeMeetingType]?.label)||'';
+    const task=await newPlannerTask('Rock: '+rock.rock,rock.owner,rock.due,'Rocks',label?('Quarterly Rock from '+label):'');
+    if(!task)return false;
+    rock.plannerId=task.id;rock.plannerSynced=true;save();render();
+    console.log('Planner rock created:',rock.rock);
+    return true;
+  }catch(e){console.warn('createRockPlannerTask:',e);return false;}
+}
+async function syncRocksToPlanner(){
+  if(!msToken){alert('Sign in with Microsoft first.');return;}
+  const rocks=getRocks().filter(r=>!r.plannerId&&r.rock&&r.status!=='done');
+  if(!rocks.length){alert('All rocks for this meeting are already in Planner.');return;}
+  if(!confirm('Send '+rocks.length+' rock(s) to Planner?'))return;
+  let ok=0;for(const r of rocks){if(await createRockPlannerTask(r))ok++;}
+  alert(ok+' of '+rocks.length+' rock(s) added to Planner.');
+}
 async function completePlannerTask(id){
   if(!msToken||!id)return;
   try{const t=await gGet(`planner/tasks/${id}`);await gPatch(`planner/tasks/${id}`,{percentComplete:100},t['@odata.etag']);}catch(e){}
+}
+
+// ── TEAMS CHANNEL POSTS ─────────────────────────────────────────────────────────
+function escH(t){return String(t??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function teamsChannelFor(type){return (D.teamsChannels||{})[type||activeMeetingType]||null;}
+async function postToTeams(kind,item){
+  if(!msToken)return;
+  const ch=teamsChannelFor();
+  if(!ch||!ch.teamId||!ch.channelId)return;
+  const label=(MEETING_TYPES[activeMeetingType]?.label)||'Weekly Sync';
+  let html;
+  if(kind==='rock'){
+    html=`🏔️ <b>New Rock</b> (${escH(label)})<br><b>${escH(item.rock)}</b><br>Owner: ${escH(item.owner)} &nbsp;•&nbsp; Due: ${escH(item.due)}`;
+  }else{
+    html=`✅ <b>New To-Do</b> (${escH(label)})<br><b>${escH(item.task)}</b><br>Owner: ${escH(item.owner)} &nbsp;•&nbsp; Due: ${escH(item.due)}`+(item.notes?`<br><i>${escH(item.notes)}</i>`:'');
+  }
+  html+=`<br><span style="color:#888">Added by ${escH(msUser?.displayName||'the meeting app')}</span>`;
+  try{
+    await gPost(`teams/${ch.teamId}/channels/${ch.channelId}/messages`,{body:{contentType:'html',content:html}});
+    item.teamsPosted=true;save();render();
+  }catch(e){console.warn('Teams post failed:',e);}
+}
+async function loadTeamsChannelOptions(){
+  const box=document.getElementById('steams');if(!box)return;
+  const types=Object.keys(MEETING_TYPES);
+  const cur=D.teamsChannels||{};
+  if(!msToken){
+    box.innerHTML='<div style="font-size:12px;color:var(--t2);padding:4px 0">Sign in with Microsoft to choose channels.</div>';
+    return;
+  }
+  box.innerHTML='<div style="font-size:12px;color:var(--t2);padding:4px 0">Loading your Teams channels...</div>';
+  let opts=[];
+  try{
+    const teams=(await gGet('me/joinedTeams','?$select=id,displayName')).value||[];
+    for(const t of teams){
+      try{
+        const chs=(await gGet(`teams/${t.id}/channels`,'?$select=id,displayName')).value||[];
+        chs.forEach(c=>opts.push({teamId:t.id,channelId:c.id,name:t.displayName+' › '+c.displayName}));
+      }catch(e){}
+    }
+  }catch(e){
+    box.innerHTML='<div style="font-size:12px;color:var(--r,#b00);padding:4px 0">Could not load Teams channels. The Teams permissions may still need approval in Azure.</div>';
+    return;
+  }
+  box.innerHTML=types.map(k=>{
+    const sel=cur[k];
+    const o=['<option value="">— Don\'t post —</option>'].concat(opts.map((c,i)=>`<option value="${i}" ${sel&&sel.channelId===c.channelId?'selected':''}>${escH(c.name)}</option>`)).join('');
+    return `<div class="srow"><label>${escH(MEETING_TYPES[k].label)}</label><select id="stc-${k}" style="flex:1">${o}</select></div>`;
+  }).join('');
+  window._teamsOpts=opts;
+}
+function readTeamsChannelSettings(){
+  if(!window._teamsOpts)return;
+  const out=Object.assign({},D.teamsChannels||{});
+  Object.keys(MEETING_TYPES).forEach(k=>{
+    const el=document.getElementById('stc-'+k);if(!el)return;
+    if(el.value==='')delete out[k];
+    else{const c=window._teamsOpts[parseInt(el.value)];if(c)out[k]=c;}
+  });
+  D.teamsChannels=out;
 }
 
 // ── HELPERS ───────────────────────────────────────────────────────────────────
@@ -1124,7 +1226,7 @@ async function sendSummaryEmail(){
     const emailRocks=getRocks();
     if(emailRocks&&emailRocks.length){
       emailRocks.forEach(r=>{
-        const sc=r.status==='on'?'✅ On track':r.status==='risk'?'⚠️ At risk':'❌ Off track';
+        const sc=r.status==='done'?'🏁 Done':r.status==='on'?'✅ On track':r.status==='risk'?'⚠️ At risk':'❌ Off track';
         rocksHtml+=`<tr><td style="padding:6px 10px;border:1px solid #e2e4e7">${r.rock}</td><td style="padding:6px 10px;border:1px solid #e2e4e7">${r.owner}</td><td style="padding:6px 10px;border:1px solid #e2e4e7">${r.due}</td><td style="padding:6px 10px;border:1px solid #e2e4e7;text-align:center">${sc}</td></tr>`;
       });
     }else if(!emailRocks||!emailRocks.length){rocksHtml+='<tr><td colspan="4" style="padding:8px 10px;border:1px solid #e2e4e7;color:#6b7280">No rocks this quarter</td></tr>';}
@@ -1306,7 +1408,7 @@ function render(){
   const scOn=allSC.filter(r=>status(r.values[wk],r.goal)==='g').length;
   const openT=(md.todos||[]).filter(t=>t.status==='open').length;
   const openI=(md.ids||[]).filter(i=>i.status==='open').length;
-  const rOn=getRocks().filter(r=>r.status==='on').length;
+  const rOn=getRocks().filter(r=>r.status==='on'||r.status==='done').length;
   const sg=document.getElementById('sgrid');
   if(sg)sg.innerHTML=`
     <div class="scard"><div class="slbl">Scorecard on track</div><div class="sval ${scOn===allSC.length&&allSC.length>0?'cg':'ca'}">${scOn}/${allSC.length}</div><div class="ssub">metrics this week</div></div>
@@ -1393,8 +1495,8 @@ function delSC(k,ri){if(confirm('Delete this metric?')){D.scorecard[k].splice(ri
 // ── ROCKS ─────────────────────────────────────────────────────────────────────
 function rRocks(){
   var rocks=getRocks();
-  var pl={on:'pon',off:'pof',risk:'pri'};
-  var lb={on:'On track',off:'Off track',risk:'At risk'};
+  var pl={on:'pon',off:'pof',risk:'pri',done:'pon'};
+  var lb={on:'On track',off:'Off track',risk:'At risk',done:'Done ✓'};
   var out='';
   if(!rocks.length){
     out='<div style="padding:2rem;text-align:center;color:var(--t2);font-size:13px">No rocks this quarter</div>';
@@ -1420,12 +1522,15 @@ function rRocks(){
       out+='<div style="font-size:11px;color:var(--t2);display:flex;gap:8px;align-items:center;flex-wrap:wrap">';
       out+='Owner: <input class="ie" value="'+qo+'" style="font-size:11px;width:110px" oninput="updRF('+ri+String.fromCharCode(44)+"'owner'"+String.fromCharCode(44)+'this.value)"/>';
       out+='Due: <input class="ie" value="'+qd+'" style="font-size:11px;width:100px" oninput="updRF('+ri+String.fromCharCode(44)+"'due'"+String.fromCharCode(44)+'this.value)"/>';
+      if(r.plannerSynced)out+='<span class="ptag">✓ Planner</span>';
+      if(r.teamsPosted)out+='<span class="ptag">✓ Teams</span>';
       out+='</div></div>';
       out+='<div style="display:flex;gap:6px;align-items:center;flex-shrink:0">';
       out+='<select style="font-size:11px" onchange="updRS('+ri+',this.value)">';
       out+='<option value="on"'+(r.status==='on'?' selected':'')+'>On track</option>';
       out+='<option value="risk"'+(r.status==='risk'?' selected':'')+'>At risk</option>';
       out+='<option value="off"'+(r.status==='off'?' selected':'')+'>Off track</option>';
+      out+='<option value="done"'+(r.status==='done'?' selected':'')+'>Done</option>';
       out+='</select>';
       out+='<button class="rbtn" onclick="delR('+ri+')"><i class="ti ti-trash" style="font-size:12px"></i></button>';
       out+='</div></div>';
@@ -1448,6 +1553,7 @@ function rRocks(){
     out+
     '<div style="display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--bd);background:var(--bg2)">'+
     '<button class="addbtn" style="border:none;padding:0;flex:1;background:none" onclick="openModal(\'rock\')"><i class="ti ti-plus"></i> Add rock</button>'+
+    (msToken&&getRocks().some(function(x){return !x.plannerId&&x.status!=='done';})?'<button onclick="syncRocksToPlanner()" style="font-size:12px;padding:7px 12px;border-radius:var(--rs);border:1px solid var(--bd);background:var(--bg);color:var(--t);cursor:pointer;display:flex;align-items:center;gap:5px"><i class="ti ti-brand-microsoft"></i> Send rocks to Planner</button>':'')+
     '<button onclick="saveAllRocks()" style="font-size:12px;padding:7px 16px;border-radius:var(--rs);border:none;background:var(--o);color:#fff;cursor:pointer;font-weight:700;display:flex;align-items:center;gap:5px"><i class="ti ti-device-floppy"></i> Save rocks</button>'+
     '</div></div>';
 }
@@ -1469,7 +1575,7 @@ function updRF(i,f,v){
     }
   },800);
 }
-function updRS(i,v){var r=getRocks();if(!r[i])return;r[i].status=v;save();render();}
+function updRS(i,v){var r=getRocks();if(!r[i])return;r[i].status=v;if(v==='done'&&r[i].plannerId)completePlannerTask(r[i].plannerId);save();render();}
 function flushRockFields(){
   var rocks=getRocks();
   for(var i=0;i<rocks.length;i++){
@@ -1558,7 +1664,7 @@ function rTodos(){
               <input class="ie" value="${t.due}" style="font-size:11px;color:var(--t2);width:70px"
                 oninput="updTF(${i},'due',this.value)"/>
             </div>
-            ${t.plannerSynced?'<span class="ptag">✓ Planner</span>':''}
+            ${t.plannerSynced?'<span class="ptag">✓ Planner</span>':''}${t.teamsPosted?'<span class="ptag">✓ Teams</span>':''}
             <div style="margin-left:auto;display:flex;gap:4px">
               <select onchange="updTS(${i},this.value)"
                 style="font-size:11px;padding:2px 6px;border-radius:var(--rs);border:1px solid var(--bd);background:var(--bg2);color:var(--t);cursor:pointer">
@@ -1660,7 +1766,7 @@ function saveIdsNote(i){
   }
 }
 function updTF(i,f,v){const md=mData();md.todos[i][f]=v;save();}
-function updTS(i,v){const md=mData();md.todos[i].status=v;save();render();}
+function updTS(i,v){const md=mData();md.todos[i].status=v;if(v==='done'&&md.todos[i].plannerId)completePlannerTask(md.todos[i].plannerId);save();render();}
 function delT(i){if(confirm('Delete this to-do?')){const md=mData();md.todos.splice(i,1);save();render();}}
 
 
@@ -1907,7 +2013,7 @@ function openModal(type){
   let f='';
   if(type==='hl')f=`<div class="fld"><label>Person name</label><input id="f1" placeholder="e.g. Store Manager"/></div>`;
   if(type==='sc')f=`<div class="fld"><label>Metric name</label><input id="f1" placeholder="e.g. Oil changes"/></div><div class="fld"><label>Owner</label><input id="f2" placeholder="e.g. Andy"/></div><div class="fld"><label>Weekly goal</label><input id="f3" type="number" placeholder="e.g. 4"/></div><div class="fld"><label>Frequency note (optional)</label><input id="f4" placeholder="e.g. 2-4/month"/></div>`;
-  if(type==='rock')f=`<div class="fld"><label>Rock description</label><input id="f1" placeholder="e.g. Launch training program"/></div><div class="fld"><label>Owner</label><input id="f2" placeholder="e.g. Andy"/></div><div class="fld"><label>Due date</label><input id="f3" placeholder="e.g. Sep 30, 2026"/></div>`;
+  if(type==='rock')f=`<div class="fld"><label>Rock description</label><input id="f1" placeholder="e.g. Launch training program"/></div>${memberSelect('','f2').replace('Assign to','Owner')}<div class="fld"><label>Due date</label><input id="f3" placeholder="e.g. Sep 30, 2026"/></div>${msToken?`<div style="font-size:11px;color:var(--gr);padding:4px 0;display:flex;align-items:center;gap:5px"><i class="ti ti-brand-microsoft"></i> Will sync to Planner${teamsChannelFor()?' and post to Teams':''} automatically</div>`:''}`;
   if(type==='todo')f=`<div class="fld"><label>Task</label><input id="f1" placeholder="e.g. Update handbook"/></div>${memberSelect('','f2')}<div class="fld"><label>Due date</label><input id="f3" placeholder="e.g. Jul 14"/></div><div class="fld"><label>Notes (optional)</label><textarea id="f4" placeholder="Add context, details, or background..." style="min-height:72px;resize:vertical"></textarea></div>${msToken&&msPlanId?`<div style="font-size:11px;color:var(--gr);padding:4px 0;display:flex;align-items:center;gap:5px"><i class="ti ti-brand-microsoft"></i> Will sync to Planner & To Do automatically</div>`:''}`;
   if(type==='ids')f=`<div class="fld"><label>Issue / Opportunity</label><input id="f1" placeholder="Describe the issue or opportunity"/></div><div class="fld"><label>Raised by</label><input id="f2" placeholder="e.g. Andy"/></div><div class="fld"><label>Priority</label><select id="f3"><option value="high">High</option><option value="med" selected>Medium</option><option value="low">Low</option></select></div><div class="fld"><label>Notes (optional)</label><textarea id="f4" placeholder="Add context, background, or details..." style="min-height:72px;resize:vertical"></textarea></div>`;
   document.getElementById('mfields').innerHTML=f;
@@ -1921,8 +2027,8 @@ function saveModal(){
   const t=modalCtx;
   if(t==='hl'&&v('f1'))D.headlines.push({id:Date.now(),person:v('f1'),text:''});
   else if(t==='sc'&&v('f1')){const k=DEF_SC_KEYS[activeSCTab];D.scorecard[k].push({id:Date.now(),metric:v('f1'),owner:v('f2')||'—',goal:v('f3')||'1',freq:v('f4')||'Weekly',values:{}});}
-  else if(t==='rock'&&v('f1')){const r=getRocks();r.push({id:Date.now(),rock:v('f1'),owner:v('f2')||'—',due:v('f3')||'—',status:'on'});}
-  else if(t==='todo'&&v('f1')){const md=mData();if(!md.todos)md.todos=[];const todo={id:Date.now(),task:v('f1'),owner:v('f2')||'—',due:v('f3')||curWeek(),notes:v('f4')||'',status:'open',weekCreated:curWeek()};md.todos.push(todo);if(msToken&&msPlanId)createPlannerTask(todo);}
+  else if(t==='rock'&&v('f1')){const r=getRocks();const rock={id:Date.now(),rock:v('f1'),owner:v('f2')||'—',due:v('f3')||'—',status:'on'};r.push(rock);if(msToken){createRockPlannerTask(rock);postToTeams('rock',rock);}}
+  else if(t==='todo'&&v('f1')){const md=mData();if(!md.todos)md.todos=[];const todo={id:Date.now(),task:v('f1'),owner:v('f2')||'—',due:v('f3')||curWeek(),notes:v('f4')||'',status:'open',weekCreated:curWeek()};md.todos.push(todo);if(msToken){createPlannerTask(todo);postToTeams('todo',todo);}}
   else if(t==='ids'&&v('f1')){const md=mData();if(!md.ids)md.ids=[];md.ids.push({id:Date.now(),issue:v('f1'),raisedBy:v('f2')||'—',priority:v('f3')||'med',notes:v('f4')||'',status:'open',weekCreated:curWeek()});}
   save();closeModal();render();
 }
@@ -1935,6 +2041,7 @@ function openSettings(){
   ST.scTabs.forEach((t,i)=>{const el=document.getElementById('ss'+i);if(el)el.value=t;});
   document.getElementById('sagenda').innerHTML=ST.agendaItems.map((a,i)=>`<div class="srow"><label>Item ${i+1}</label><input id="sa${i}" value="${a.label}" style="flex:1"/><input id="sm${i}" type="number" value="${a.minutes}" style="width:52px;flex:none" title="Minutes"/></div>`).join('');
   document.getElementById('soverlay').classList.add('open');
+  loadTeamsChannelOptions();
 }
 function closeSettings(){document.getElementById('soverlay').classList.remove('open');}
 document.getElementById('soverlay').addEventListener('click',e=>{if(e.target===document.getElementById('soverlay'))closeSettings();});
@@ -1944,6 +2051,7 @@ function saveSettings(){
   ST.navTabs=ST.navTabs.map((_,i)=>{const el=document.getElementById('sn'+i);return el&&el.value.trim()?el.value.trim():_;});
   ST.scTabs=ST.scTabs.map((_,i)=>{const el=document.getElementById('ss'+i);return el&&el.value.trim()?el.value.trim():_;});
   ST.agendaItems=ST.agendaItems.map((a,i)=>{const l=document.getElementById('sa'+i),m=document.getElementById('sm'+i);return{label:l&&l.value.trim()?l.value.trim():a.label,minutes:m?parseInt(m.value)||a.minutes:a.minutes};});
+  readTeamsChannelSettings();
   saveSettings2(ST); // save locally
   D.settings=ST;    // include in shared data
   save();           // push to SharePoint
